@@ -1,0 +1,586 @@
+--[[
+    PRAYERS FOR BULLETS  —  v5.2 (FAST VIS + DEFAULT AIM ON)
+    ==================================================================
+    OPTIMIZED: Visibility checks now short-circuit and are completely 
+               skipped if no features require them (Massive FPS boost).
+    CHANGED: Aimbot is Enabled by default.
+    CHANGED: Rebranded from VECTO to PRAYERS FOR BULLETS (PFB).
+    ==================================================================
+]]
+
+-- =========================================================
+-- THEME & MATH
+-- =========================================================
+local theme = {
+    accent  = {1.0, 1.0, 1.0, 1.0},
+    accent2 = {0.40, 0.80, 0.95, 1.0},
+    base    = {0.07, 0.07, 0.10, 0.85},
+    panel   = {0.09, 0.09, 0.13, 0.90},
+    field   = {0.12, 0.12, 0.18, 0.92},
+    field_hi= {0.18, 0.18, 0.26, 0.95},
+    rail    = {0.25, 0.25, 0.35, 0.98},
+    text    = {0.92, 0.94, 0.98, 1.0},
+    sub     = {0.55, 0.57, 0.63, 1.0},
+    ok      = {0.35, 0.82, 0.55, 1.0},
+    wall_col= {0.6, 0.6, 0.6, 1.0},
+}
+
+local anim = {}
+local _dt = 0
+local function clamp(v, lo, hi) return v<lo and lo or (v>hi and hi or v) end
+local function approach(key, target, speed)
+    local v = anim[key]; if v==nil then v=target end
+    v = v + (target-v) * clamp(_dt*(speed or 12), 0, 1)
+    anim[key] = v; return v
+end
+local function a(c, alpha) return { c[1], c[2], c[3], (c[4] or 1) * alpha } end
+local function mix(c1, c2, t)
+    return { c1[1]+(c2[1]-c1[1])*t, c1[2]+(c2[2]-c1[2])*t, c1[3]+(c2[3]-c1[3])*t, (c1[4] or 1)+((c2[4] or 1)-(c1[4] or 1))*t }
+end
+local function hsv_to_rgb(h, s, v)
+    h = (h % 1) * 6; local i = math.floor(h); local f = h - i
+    local p = v*(1-s); local q = v*(1-s*f); local t = v*(1-s*(1-f))
+    if i == 0 then return {v,t,p,1}; elseif i == 1 then return {q,v,p,1}
+    elseif i == 2 then return {p,v,t,1}; elseif i == 3 then return {p,q,v,1}
+    elseif i == 4 then return {t,p,v,1}; else return {v,p,q,1} end
+end
+
+-- =========================================================
+-- UI STATE & VK NAMES
+-- =========================================================
+local ui = {
+    open = false, x = 200, y = 200, w = 450, h = 450,
+    tab = 1, drag = nil, capture = nil, scroll_y = 0,
+    vals = {}, binds = {},
+    mouse = { x=0, y=0, down=false, was=false, clicked=false },
+    hitmarker_time = 0,
+}
+
+local hud = { x = 1500, y = 10, drag = nil }
+
+local VK = {
+    [0x01]="LMB",[0x02]="RMB",[0x04]="MMB",[0x05]="M4",[0x06]="M5",
+    [0x08]="BACK",[0x09]="TAB",[0x0D]="ENTER",[0x10]="SHIFT",[0x11]="CTRL",
+    [0x12]="ALT",[0x14]="CAPS",[0x1B]="ESC",[0x20]="SPACE",[0x2D]="INS",
+    [0x21]="PGUP",[0x22]="PGDN",
+}
+for i=0,9 do VK[0x30+i]=tostring(i) end
+for i=0,25 do VK[0x41+i]=string.char(65+i) end
+for i=1,12 do VK[0x6F+i]="F"..i end
+local function vk_name(vk) if vk==nil or vk==0 then return "NONE" end return VK[vk] or string.format("0x%02X",vk) end
+
+-- =========================================================
+-- FEATURE DEFAULTS
+-- =========================================================
+ui.vals["aim_on"] = true -- DEFAULT ON
+ui.vals["aim_vis"] = 1; ui.vals["aim_fov"] = 120
+ui.vals["aim_smooth"] = 5; ui.vals["aim_bone"] = 5; ui.vals["aim_draw_fov"] = true
+ui.vals["aim_prediction"] = false; ui.vals["aim_pred_dist"] = 5; ui.binds["aim_key"] = 0x06
+
+ui.vals["hum_on"] = false; ui.vals["hum_jitter"] = 2; ui.vals["hum_miss"] = 5
+
+ui.vals["esp_on"] = true; ui.vals["esp_box"] = true; ui.vals["esp_name"] = true
+ui.vals["esp_health"] = true; ui.vals["esp_snapline"] = false; ui.vals["esp_wall"] = false
+ui.vals["cham_on"] = true; ui.vals["cham_style"] = 1; ui.vals["cham_xray"] = true
+ui.vals["cham_anim"] = 1; ui.vals["cham_anim_spd"] = 5
+ui.vals["vis_dmg_nums"] = true; ui.vals["vis_hitmarker"] = true; ui.vals["vis_tracers"] = true
+ui.vals["vis_radar"] = true; ui.vals["vis_radar_size"] = 160; ui.vals["vis_radar_range"] = 150
+ui.vals["vis_offscreen"] = true; ui.vals["list_on"] = true
+
+ui.vals["set_max_dist"] = 500; ui.vals["vis_opacity"] = 85; ui.vals["vis_stars"] = true
+
+local bones_list = {"Head", "Neck", "Torso", "Pelvis", "Closest"}
+local vis_list = {"Visible Only", "Always (Wall Pen)"}
+local cham_styles = {"Filled", "Outline", "Glow"}
+local cham_anim_modes = {"Static", "Vortex", "Pulse"}
+
+local dmg_particles = {}
+local tracer_particles = {}
+local hp_tracker = {}
+local star_particles = {}; local star_timer = 0
+
+-- =========================================================
+-- HELPERS & UI WIDGETS
+-- =========================================================
+local function inside(mx, my, x, y, w, h) return mx >= x and mx <= x + w and my <= y + h and my >= y end
+local function tsize(s, sz) return draw.GetTextSize(s, sz or 12) end
+local function tmid(x, y, h, s, col, sz) sz = sz or 12; local _, th = tsize(s, sz); draw.Text(x, y + (h - th) * 0.5, s, col, sz) end
+local function tright(xr, y, h, s, col, sz) sz = sz or 12; local tw, th = tsize(s, sz); draw.Text(xr-tw, y + (h - th) * 0.5, s, col, sz) end
+
+local function w_group(name, x, y, w, ap)
+    if y > ui.y + ui.h - 40 or y + 32 < ui.y + 70 then return 32 end
+    draw.RectFilled(x, y, w, 28, a(theme.panel, ap), 4)
+    tmid(x + 10, y, 28, name, a(theme.accent, ap), 14)
+    draw.RectFilled(x, y + 28, w, 2, a(theme.accent, ap*0.6), 0)
+    return 32
+end
+local function w_toggle(id, label, x, y, w, ap)
+    if y + 28 < ui.y + 70 or y > ui.y + ui.h - 10 then return 28 end
+    local val = ui.vals[id]; local hot = inside(ui.mouse.x, ui.mouse.y, x, y, w, 26) and ap > 0.9 and not ui.capture
+    if hot and ui.mouse.clicked then ui.vals[id] = not val end
+    local hv = approach("th_"..id, hot and 1 or 0, 14); tmid(x + 10, y, 26, label, a(mix(theme.text, theme.accent, hv*0.25), ap), 13)
+    local pw, ph = 34, 16; local px, py = x + w - pw - 10, y + (26 - ph) * 0.5; local rv = approach("tg_"..id, val and 1 or 0, 16)
+    draw.RectFilled(px, py, pw, ph, a(mix(theme.field, theme.accent, rv), ap), ph*0.5)
+    draw.Rect(px, py, pw, ph, a(mix(theme.rail, theme.accent, rv*0.8), ap), ph*0.5, 1)
+    local kr = (ph - 6) * 0.5; draw.CircleFilled(px + 3 + kr + (pw - ph) * rv, py + ph*0.5, kr, a({1,1,1,1}, ap), 24); return 28
+end
+local function w_slider(id, label, x, y, w, min, max, ap, suffix)
+    if y + 32 < ui.y + 70 or y > ui.y + ui.h - 10 then return 32 end
+    local val = ui.vals[id]; local display = tostring(val) .. (suffix or "")
+    tmid(x + 10, y, 16, label, a(theme.text, ap*0.9), 13); tright(x + w - 10, y, 16, display, a(theme.accent, ap), 12)
+    local tx, ty, tw, th = x + 10, y + 21, w - 20, 4; local target = (val - min) / (max - min)
+    local hot = inside(ui.mouse.x, ui.mouse.y, x, y, w, 26) and ap > 0.9 and not ui.capture
+    if hot and ui.mouse.clicked and not ui.drag then ui.drag = { kind="slider", id=id, min=min, max=max, x=tx, w=tw } end
+    if ui.drag and ui.drag.kind == "slider" and ui.drag.id == id then local f = clamp((ui.mouse.x - tx) / tw, 0, 1); ui.vals[id] = math.floor(min + f * (max - min) + 0.5); target = f end
+    local fill = approach("sl_"..id, target, 18)
+    draw.RectFilled(tx, ty, tw, th, a(theme.rail, ap), th*0.5)
+    if fill > 0.001 then local fw = math.max(th, tw * fill); draw.RectFilled(tx, ty, fw, th, a(theme.accent, ap), th*0.5) end
+    return 32
+end
+local function w_combo(id, label, items, x, y, w, ap)
+    if y + 28 < ui.y + 70 or y > ui.y + ui.h - 10 then return 28 end
+    local val = ui.vals[id]; local bw, bh = 140, 22; local bx, by = x + w - bw - 10, y + (28 - bh) * 0.5
+    tmid(x + 10, y, 28, label, a(theme.text, ap*0.9), 13); local hot = inside(ui.mouse.x, ui.mouse.y, bx, by, bw, bh) and ap > 0.9 and not ui.capture
+    local hv = approach("cb_"..id, hot and 1 or 0, 14)
+    draw.RectFilled(bx, by, bw, bh, a(mix(theme.field, theme.field_hi, hv), ap), 6)
+    draw.Rect(bx, by, bw, bh, a(mix(theme.rail, theme.accent, hv*0.8), ap), 6, 1)
+    tmid(bx + 9, by, bh, items[val] or "?", a(theme.text, ap*0.95), 12); tright(bx + bw - 8, by, bh, "v", a(theme.sub, ap), 10)
+    if hot and ui.mouse.clicked then ui.vals[id] = (val % #items) + 1; ui.mouse.clicked = false end; return 28
+end
+local function w_bind(id, label, x, y, w, ap)
+    if y + 28 < ui.y + 70 or y > ui.y + ui.h - 10 then return 28 end
+    local vk = ui.binds[id]; local cap = (ui.capture == id); local display = cap and "[...]" or vk_name(vk)
+    local tw = tsize(display, 11); local bw = math.max(50, tw + 16); local bx, by = x + w - bw - 10, y + (28 - 18) * 0.5
+    tmid(x + 10, y, 28, label, a(cap and theme.accent or theme.text, ap), 13)
+    local hot = inside(ui.mouse.x, ui.mouse.y, bx, by, bw, 18) and ap > 0.9 and not ui.capture
+    if hot and ui.mouse.clicked then ui.capture = id; ui.mouse.clicked = false end
+    local hv = approach("bd_"..id, (hot or cap) and 1 or 0, 14)
+    draw.RectFilled(bx, by, bw, 18, a(mix(theme.field, theme.accent, hv*0.4), ap), 4)
+    draw.Rect(bx, by, bw, 18, a(mix(theme.rail, theme.accent, hv), ap), 4, 1)
+    tmid(bx, by, 18, display, a(cap and theme.accent or theme.text, ap), 11); return 28
+end
+
+
+-- =========================================================
+-- MAIN RENDER LOOP
+-- =========================================================
+OnFrame = function()
+    _dt = utility.GetDeltaTime()
+    local mx, my = utility.GetMousePos()
+    ui.mouse.x, ui.mouse.y = mx, my
+    ui.mouse.clicked = (ui.mouse.down and not ui.mouse.was)
+    
+    if ui.capture then
+        local bound = false
+        for vk = 0x08, 0xFF do if input.IsKeyDown(vk) then ui.binds[ui.capture] = vk; bound = true; break end end
+        if not bound then if input.IsKeyDown(0x05) then ui.binds[ui.capture] = 0x05; bound = true elseif input.IsKeyDown(0x06) then ui.binds[ui.capture] = 0x06; bound = true end end
+        if bound or input.IsKeyDown(0x1B) then ui.capture = nil end
+    end
+    
+    if not ui.mouse.down then ui.drag = nil; hud.drag = nil end
+    
+    ui.open = input.IsKeyDown(0x09) -- HOLD TAB
+
+    local op_factor = ui.vals["vis_opacity"] / 100.0
+    theme.base[4] = 0.85 * op_factor; theme.panel[4] = 0.90 * op_factor; theme.field[4] = 0.92 * op_factor; theme.field_hi[4] = 0.95 * op_factor
+
+    local max_dist = ui.vals["set_max_dist"]
+    local cx, cy = input.GetScreenCenter()
+    local cam_pos = camera.GetPosition()
+    local sw, sh = draw.GetScreenSize()
+    local fov_size = ui.vals["aim_fov"]
+    
+    -- Pre-calculate if we actually NEED visibility checks this frame
+    local aim_active = ui.vals["aim_on"] and input.IsKeyDown(ui.binds["aim_key"])
+    local needs_vis = (aim_active and ui.vals["aim_vis"] == 1) 
+                   or (ui.vals["esp_on"] and not ui.vals["esp_wall"]) 
+                   or (ui.vals["cham_on"] and not ui.vals["cham_xray"]) 
+                   or ui.vals["vis_offscreen"]
+
+    -- =================== STARS EFFECT ===================
+    if ui.vals["vis_stars"] and ui.open then
+        star_timer = star_timer + _dt
+        if star_timer > 0.4 then star_timer = 0; table.insert(star_particles, { x = ui.x + math.random(0, ui.w), y = ui.y, vy = math.random(5, 15), base_alpha = math.random()*0.4 + 0.4 }) end
+        for i, p in ipairs(star_particles) do
+            p.y = p.y + p.vy * _dt
+            local twinkle = math.sin(utility.GetTime() * 3 + p.x) * 0.15
+            local alpha = clamp(p.base_alpha + twinkle, 0.1, 0.8)
+            if p.y < ui.y + ui.h then draw.CircleFilled(p.x, p.y, 1.5, a({1, 1, 1, 1}, alpha), 4) else star_particles[i] = nil end
+        end
+        local clean_stars = {}; for _, p in pairs(star_particles) do if p then table.insert(clean_stars, p) end end; star_particles = clean_stars
+    else star_particles = {} end
+
+    -- =================== PLAYER LOOP & DAMAGE LOGIC ===================
+    local aim_target_pos = nil; local aim_target_p = nil
+    
+    local lp = entity.GetLocalPlayer()
+    if lp and lp.IsAlive then
+        local best_screen_dist = fov_size
+        
+        for _, p in ipairs(entity.GetPlayers()) do
+            if p.IsAlive then
+                local dist = p:DistanceTo()
+                if dist <= max_dist then
+                    
+                    if not p.IsLocal then
+                        local current_hp = p.Health
+                        local old_hp = hp_tracker[p.UserId] or p.MaxHealth
+                        local delta_hp = old_hp - current_hp
+                        
+                        if delta_hp > 0.5 then 
+                            if ui.vals["vis_dmg_nums"] and p.HeadPosition then
+                                table.insert(dmg_particles, { pos = p.HeadPosition, dmg = math.floor(delta_hp + 0.5), time = utility.GetTime(), vy = 2 })
+                            end
+                            if ui.vals["vis_hitmarker"] then ui.hitmarker_time = utility.GetTime() end
+                            if ui.vals["vis_tracers"] and p.HeadPosition then
+                                table.insert(tracer_particles, { start_pos = cam_pos, end_pos = p.HeadPosition, time = utility.GetTime() })
+                            end
+                        end
+                        hp_tracker[p.UserId] = current_hp
+                        
+                        -- --- FAST UNIFIED Visible Check ---
+                        local is_vis = false
+                        if needs_vis and p.HeadPosition and p.Position then
+                            -- Short-circuit: Head is most likely visible, check it first to skip the rest
+                            is_vis = raycast.IsVisible(cam_pos, p.HeadPosition) 
+                                or raycast.IsVisible(cam_pos, p.Position) 
+                                or raycast.IsVisible(cam_pos, p.Position + Vector3.New(0, 1.5, 0))
+                                or raycast.IsVisible(cam_pos, p.Position + Vector3.New(1.5, 0, 0))
+                                or raycast.IsVisible(cam_pos, p.Position - Vector3.New(1.5, 0, 0))
+                        end
+                        
+                        if ui.vals["cham_on"] then
+                            local c1 = theme.accent; local c2 = theme.wall_col; local style = ui.vals["cham_style"] - 1
+                            if ui.vals["cham_xray"] then if not is_vis then draw.ChamsPlayer(p, c2, style) end; draw.ChamsPlayer(p, c1, style)
+                            else if is_vis then draw.ChamsPlayer(p, c1, style) end end
+                            if ui.vals["cham_anim"] == 2 then draw.ChamsPlayer(p, hsv_to_rgb(utility.GetTime() * (ui.vals["cham_anim_spd"] / 10.0), 1.0, 1.0), 2)
+                            elseif ui.vals["cham_anim"] == 3 then draw.ChamsPlayer(p, mix(c1, c2, math.sin(utility.GetTime() * ui.vals["cham_anim_spd"]) * 0.5 + 0.5), 2) end
+                        end
+                        
+                        if ui.vals["esp_on"] then
+                            local can_draw = true; local col = theme.accent
+                            if not is_vis then if ui.vals["esp_wall"] then col = theme.wall_col else can_draw = false end end
+                            if can_draw then local b = p:GetBounds()
+                                if b.valid then
+                                    if ui.vals["esp_box"] then draw.CornerBox(b.x, b.y, b.w, b.h, a(col, 0.9)) end
+                                    if ui.vals["esp_name"] then local name_str = p.Name .. " [" .. math.floor(dist) .. "m]"; local tw, th = tsize(name_str, 13); draw.Text(b.x + b.w/2 - tw/2, b.y - th - 2, name_str, a(col, 1.0), 13) end
+                                    if ui.vals["esp_health"] then draw.HealthBar(b.x - 6, b.y, b.h, p.Health, p.MaxHealth) end
+                                    if ui.vals["esp_snapline"] then draw.Line(sw/2, sh, b.x + b.w/2, b.y + b.h, a(col, 0.4), 1) end
+                                end
+                            end
+                        end
+                        
+                        if ui.vals["vis_offscreen"] then
+                            local sx, sy, ok = draw.WorldToScreen(p.Position.X, p.Position.Y, p.Position.Z)
+                            if not ok or sx < 0 or sx > sw or sy < 0 or sy > sh then
+                                local dir_to_target = (p.Position - cam_pos)
+                                local forward = camera.GetLookVector()
+                                local dir_flat = Vector3.New(dir_to_target.X, 0, dir_to_target.Z)
+                                local forward_flat = Vector3.New(forward.X, 0, forward.Z)
+                                local dot = forward_flat:Dot(dir_flat)
+                                local cross_y = forward_flat.X * dir_flat.Z - forward_flat.Z * dir_flat.X
+                                local angle = math.atan2(cross_y, dot)
+                                
+                                local target_x = cx + math.cos(angle) * fov_size
+                                local target_y = cy + math.sin(angle) * fov_size
+                                target_x = clamp(target_x, 20, sw - 20)
+                                target_y = clamp(target_y, 20, sh - 20)
+                                
+                                local col = theme.accent
+                                if not is_vis then col = theme.wall_col end
+                                local tri_size = 12
+                                local p1 = { x = target_x + math.cos(angle) * tri_size, y = target_y + math.sin(angle) * tri_size }
+                                local p2 = { x = target_x + math.cos(angle + 2.5) * tri_size/2, y = target_y + math.sin(angle + 2.5) * tri_size/2 }
+                                local p3 = { x = target_x + math.cos(angle - 2.5) * tri_size/2, y = target_y + math.sin(angle - 2.5) * tri_size/2 }
+                                draw.PolyClosed({ {p1.x, p1.y}, {p2.x, p2.y}, {p3.x, p3.y} }, a(col, 0.8), 2)
+                            end
+                        end
+                        
+                        if aim_active then
+                            local bone_name = bones_list[ui.vals["aim_bone"]]
+                            local function check_bone(b_pos_3d, target_is_vis)
+                                if not b_pos_3d then return false end
+                                local bone_vis = target_is_vis
+                                if ui.vals["aim_vis"] == 2 then bone_vis = true end 
+                                if not bone_vis then return false end
+                                local bsx, bsy, bok = draw.WorldToScreen(b_pos_3d.X, b_pos_3d.Y, b_pos_3d.Z)
+                                if bok then
+                                    local screen_dist = math.sqrt((bsx - cx)^2 + (bsy - cy)^2)
+                                    if screen_dist < best_screen_dist then
+                                        best_screen_dist = screen_dist; aim_target_p = p; aim_target_pos = b_pos_3d; return true
+                                    end
+                                end
+                                return false
+                            end
+                            
+                            if bone_name == "Closest" then 
+                                check_bone(p.HeadPosition, is_vis) 
+                                check_bone(p.HeadPosition + Vector3.New(0, -0.5, 0), is_vis)
+                                check_bone(p.Position + Vector3.New(0, 1.5, 0), is_vis) 
+                                check_bone(p.Position, is_vis) 
+                                check_bone(p.Position + Vector3.New(1.5, 0.5, 0), is_vis)
+                                check_bone(p.Position - Vector3.New(1.5, 0.5, 0), is_vis)
+                                check_bone(p.Position + Vector3.New(0.5, -2, 0), is_vis) 
+                                check_bone(p.Position - Vector3.New(0.5, -2, 0), is_vis)
+                            elseif bone_name == "Head" then check_bone(p.HeadPosition, is_vis)
+                            else check_bone(p.Position, is_vis) end
+                        end
+                    end
+                else hp_tracker[p.UserId] = nil end
+            else hp_tracker[p.UserId] = nil end
+        end
+        
+        if aim_target_p and aim_target_pos then
+            if ui.vals["aim_prediction"] then local vel = aim_target_p.Velocity; if vel then aim_target_pos = aim_target_pos + (vel * (ui.vals["aim_pred_dist"] / 10.0)) end end
+            local sx, sy, ok = draw.WorldToScreen(aim_target_pos.X, aim_target_pos.Y, aim_target_pos.Z)
+            if ok then
+                local move_x = sx - cx; local move_y = sy - cy
+                
+                if ui.vals["hum_on"] then 
+                    move_x = move_x + math.random(-ui.vals["hum_jitter"], ui.vals["hum_jitter"])
+                    move_y = move_y + math.random(-ui.vals["hum_jitter"], ui.vals["hum_jitter"])
+                    if ui.vals["hum_miss"] > 0 and math.random(1, 100) <= ui.vals["hum_miss"] then
+                        move_x = move_x + math.random(-15, 15)
+                        move_y = move_y + math.random(-15, 15)
+                    end
+                end
+                
+                utility.MouseMove(move_x / (ui.vals["aim_smooth"] * 0.5), move_y / (ui.vals["aim_smooth"] * 0.5))
+            end
+        end
+    end
+
+    -- =================== VISUAL EFFECTS RENDER ===================
+    if ui.vals["vis_dmg_nums"] then
+        local clean_dmg = {}
+        for _, pt in ipairs(dmg_particles) do
+            local age = utility.GetTime() - pt.time
+            if age < 2.0 then
+                pt.vy = pt.vy + 15 * _dt
+                pt.pos = pt.pos + Vector3.New(0, pt.vy * _dt, 0)
+                local sx, sy, ok = draw.WorldToScreen(pt.pos.X, pt.pos.Y, pt.pos.Z)
+                if ok then local alpha = 1.0 - (age / 2.0); draw.Text(sx, sy, tostring(pt.dmg), a({1, 0.9, 0.3, 1}, alpha), 16) end
+                table.insert(clean_dmg, pt)
+            end
+        end
+        dmg_particles = clean_dmg
+    end
+
+    if ui.vals["vis_tracers"] then
+        local clean_tracers = {}
+        for _, tr in ipairs(tracer_particles) do
+            local age = utility.GetTime() - tr.time
+            if age < 0.8 then
+                local alpha = 1.0 - (age / 0.8)
+                local sx1, sy1, ok1 = draw.WorldToScreen(tr.start_pos.X, tr.start_pos.Y, tr.start_pos.Z)
+                local sx2, sy2, ok2 = draw.WorldToScreen(tr.end_pos.X, tr.end_pos.Y, tr.end_pos.Z)
+                if ok1 and ok2 then draw.Line(sx1, sy1, sx2, sy2, a(theme.accent, alpha), 1.5) end
+                table.insert(clean_tracers, tr)
+            end
+        end
+        tracer_particles = clean_tracers
+    end
+
+    if ui.vals["vis_hitmarker"] and utility.GetTime() - ui.hitmarker_time < 0.3 then
+        local alpha = 1.0 - ((utility.GetTime() - ui.hitmarker_time) / 0.3)
+        local size = 8
+        draw.Line(cx - size, cy - size, cx - size/2, cy - size/2, a({1, 1, 1, 1}, alpha), 2)
+        draw.Line(cx + size, cy - size, cx + size/2, cy - size/2, a({1, 1, 1, 1}, alpha), 2)
+        draw.Line(cx - size, cy + size, cx - size/2, cy + size/2, a({1, 1, 1, 1}, alpha), 2)
+        draw.Line(cx + size, cy + size, cx + size/2, cy + size/2, a({1, 1, 1, 1}, alpha), 2)
+    end
+
+    -- =================== DRAW FOV CIRCLE ===================
+    if ui.vals["aim_on"] and ui.vals["aim_draw_fov"] then
+        local pulse = approach("fov_pulse", aim_active and 1 or 0, 8)
+        draw.Circle(cx, cy, fov_size, a(mix(theme.accent, theme.accent2, pulse), 0.7 + pulse*0.3), 64, 1.5)
+    end
+
+    -- =================== COMBINED HUD (RADAR + LIST) ===================
+    local items = {}
+    if ui.vals["aim_on"] then table.insert(items, "Aimbot \t" .. vk_name(ui.binds["aim_key"])) end
+    if ui.vals["cham_on"] then table.insert(items, "Chams \t ON") end
+    
+    if ui.vals["vis_radar"] and lp and lp.IsAlive then
+        local r_s = ui.vals["vis_radar_size"]
+        local r_range = ui.vals["vis_radar_range"]
+        local list_w = math.max(r_s, 160)
+        local list_h = ui.vals["list_on"] and (26 + (#items * 20) + 10) or 0
+        
+        local clicked_radar_title = inside(mx, my, hud.x, hud.y, r_s, 26)
+        local clicked_list_title = ui.vals["list_on"] and inside(mx, my, hud.x, hud.y + r_s + 4, list_w, 26)
+        
+        if (clicked_radar_title or clicked_list_title) and ui.mouse.clicked and not ui.drag and not ui.capture and not hud.drag then
+            hud.drag = { ox = mx - hud.x, oy = my - hud.y }
+        end
+        if hud.drag then hud.x = mx - hud.drag.ox; hud.y = my - hud.drag.oy end
+        
+        draw.RectFilled(hud.x, hud.y, r_s, r_s, a(theme.base, 0.7), 4)
+        draw.Rect(hud.x, hud.y, r_s, r_s, a(theme.accent, 0.6), 4, 1)
+        tmid(hud.x + 8, hud.y, 26, "PFB", a(theme.accent, 1.0), 14)
+        
+        local cam_yaw = math.atan2(camera.GetLookVector().X, camera.GetLookVector().Z)
+        
+        for _, p in ipairs(entity.GetPlayers()) do
+            if not p.IsLocal and p.IsAlive then
+                local delta = p.Position - lp.Position
+                local dx = delta.X * math.cos(-cam_yaw) - delta.Z * math.sin(-cam_yaw)
+                local dy = delta.X * math.sin(-cam_yaw) + delta.Z * math.cos(-cam_yaw)
+                
+                local map_x = (dx / r_range) * (r_s / 2)
+                local map_y = -(dy / r_range) * (r_s / 2) 
+                
+                map_x = clamp(map_x, -r_s/2 + 4, r_s/2 - 4)
+                map_y = clamp(map_y, -r_s/2 + 4, r_s/2 - 4)
+                
+                local dot_x = hud.x + r_s/2 + map_x
+                local dot_y = hud.y + r_s/2 + map_y
+                
+                local col = theme.accent
+                if needs_vis and not is_vis then col = theme.wall_col end -- Only color by vis if needed
+                draw.CircleFilled(dot_x, dot_y, 3, a(col, 0.9), 8)
+            end
+        end
+        draw.CircleFilled(hud.x + r_s/2, hud.y + r_s/2, 4, a(theme.ok, 1.0), 8)
+        
+        if ui.vals["list_on"] and #items > 0 then
+            local list_y_start = hud.y + r_s + 4
+            
+            draw.RectFilled(hud.x, list_y_start, list_w, list_h, a(theme.base, 0.8), 4)
+            draw.Rect(hud.x, list_y_start, list_w, list_h, a(theme.accent, 0.6), 4, 1)
+            tmid(hud.x + 8, list_y_start, 26, "PFB", a(theme.accent, 1.0), 14)
+            
+            for i, item in ipairs(items) do
+                draw.Text(hud.x + 10, list_y_start + 26 + (i-1)*20 + 4, item, a(theme.text, 0.9), 12)
+            end
+        end
+    end
+
+    -- =================== DRAW UI (HOLD OPEN) ===================
+    if ui.open then
+        local appear = approach("ui_appear", 1.0, 10)
+        draw.RectFilled(ui.x, ui.y, ui.w, ui.h, a(theme.base, appear), 6)
+        draw.Rect(ui.x, ui.y, ui.w, ui.h, a(theme.accent, appear*0.8), 6, 2) 
+        
+        local bar_h = 40
+        draw.RectFilled(ui.x, ui.y, ui.w, bar_h, a(theme.panel, appear), 6)
+        tmid(ui.x + 14, ui.y + 2, bar_h - 4, "PRAYERS FOR BULLETS [HOLD TAB]", a(theme.accent, appear), 18) 
+        
+        if inside(mx, my, ui.x, ui.y, ui.w, bar_h) and ui.mouse.clicked and not ui.drag and not ui.capture and not hud.drag then
+            ui.drag = { kind="window", ox = mx - ui.x, oy = my - ui.y }
+        end
+        if ui.drag and ui.drag.kind == "window" then ui.x = mx - ui.drag.ox; ui.y = my - ui.drag.oy end
+
+        local tab_y = ui.y + bar_h + 6
+        local tab_w = 130
+        local tabs = {"Aimbot", "Visuals", "Config"}
+        for i, name in ipairs(tabs) do
+            local tx = ui.x + 10 + (i-1) * (tab_w + 4); local active = (ui.tab == i)
+            local hv = approach("tab_"..i, active and 1 or 0, 12)
+            draw.RectFilled(tx, tab_y, tab_w, 26, a(mix(theme.field, theme.accent, hv*0.3), appear), 4)
+            draw.Rect(tx, tab_y, tab_w, 26, a(theme.accent, hv*0.8), 4, 1)
+            tmid(tx, tab_y, 26, name, a(mix(theme.sub, theme.text, hv), appear), 12)
+            if inside(mx, my, tx, tab_y, tab_w, 26) and ui.mouse.clicked and not ui.capture then ui.tab = i; ui.scroll_y = 0 end
+        end
+
+        local content_top = tab_y + 36
+        local cx_ui = ui.x + 10
+        local cw = ui.w - 30 
+        
+        local content_h = 0
+        if ui.tab == 1 then content_h = 600 elseif ui.tab == 2 then content_h = 750 else content_h = 250 end
+
+        local view_h = ui.h - (content_top - ui.y) - 10
+        local max_scroll = math.max(0, content_h - view_h)
+        
+        if input.IsKeyDown(0x21) then ui.scroll_y = clamp(ui.scroll_y - 250 * _dt, 0, max_scroll) end 
+        if input.IsKeyDown(0x22) then ui.scroll_y = clamp(ui.scroll_y + 250 * _dt, 0, max_scroll) end 
+        
+        ui.scroll_y = clamp(ui.scroll_y, 0, max_scroll)
+
+        local scroll_track_x = ui.x + ui.w - 14
+        draw.RectFilled(scroll_track_x, content_top, 8, view_h, a(theme.rail, appear*0.4), 4)
+        if max_scroll > 0 then
+            local thumb_h = math.max(20, (view_h / content_h) * view_h)
+            local thumb_y = content_top + (ui.scroll_y / max_scroll) * (view_h - thumb_h)
+            draw.RectFilled(scroll_track_x, thumb_y, 8, thumb_h, a(theme.accent, appear*0.7), 4)
+            
+            if inside(mx, my, scroll_track_x, thumb_y, 8, thumb_h) and ui.mouse.clicked and not ui.drag then
+                ui.drag = { kind="scroll", top = content_top, view = view_h, max = max_scroll, thumb = thumb_h, start_scroll = ui.scroll_y, start_y = my }
+            end
+            if ui.drag and ui.drag.kind == "scroll" then
+                local moved = (my - ui.drag.start_y) / (ui.drag.view - ui.drag.thumb)
+                ui.scroll_y = clamp(ui.drag.start_scroll + moved * ui.drag.max, 0, max_scroll)
+            end
+        end
+
+        local cy_ui = content_top - ui.scroll_y
+
+        -- =================== TAB CONTENT ===================
+        if ui.tab == 1 then -- AIMBOT
+            cy_ui = cy_ui + w_group("Targeting", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("aim_on", "Enable Aimbot", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_combo("aim_vis", "Visible Check", vis_list, cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_bind("aim_key", "Aim Key", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_combo("aim_bone", "Target Bone", bones_list, cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_slider("aim_smooth", "Smoothing", cx_ui, cy_ui, cw, 1, 20, appear)
+            
+            cy_ui = cy_ui + 10 + w_group("Prediction (Max 1.0 Stud)", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("aim_prediction", "Enable Prediction", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_slider("aim_pred_dist", "Prediction Dist (0.1-1.0)", cx_ui, cy_ui, cw, 1, 10, appear, "studs")
+
+            cy_ui = cy_ui + 10 + w_group("Field of View", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_slider("aim_fov", "FOV Radius", cx_ui, cy_ui, cw, 10, 500, appear)
+            cy_ui = cy_ui + 4 + w_toggle("aim_draw_fov", "Draw FOV Circle", cx_ui, cy_ui, cw, appear)
+            
+            cy_ui = cy_ui + 10 + w_group("Mouse Humanizer", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("hum_on", "Enable Humanizer", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_slider("hum_jitter", "Micro Tremor", cx_ui, cy_ui, cw, 0, 10, appear)
+            cy_ui = cy_ui + 4 + w_slider("hum_miss", "Miss Chance %", cx_ui, cy_ui, cw, 0, 30, appear, "%")
+
+        elseif ui.tab == 2 then -- VISUALS
+            cy_ui = cy_ui + w_group("Hit Effects", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("vis_hitmarker", "Hit Markers", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("vis_tracers", "Hit Tracers", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("vis_dmg_nums", "Damage Numbers", cx_ui, cy_ui, cw, appear)
+            
+            cy_ui = cy_ui + 10 + w_group("Radar", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("vis_radar", "Enable Radar", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_slider("vis_radar_size", "Radar Size", cx_ui, cy_ui, cw, 80, 300, appear)
+            cy_ui = cy_ui + 4 + w_slider("vis_radar_range", "Radar Range", cx_ui, cy_ui, cw, 50, 500, appear, "m")
+            cy_ui = cy_ui + 4 + w_toggle("list_on", "Keybind List (Attached)", cx_ui, cy_ui, cw, appear)
+            
+            cy_ui = cy_ui + 10 + w_group("Tracking", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("vis_offscreen", "Off-Screen Arrows (FOV Bound)", cx_ui, cy_ui, cw, appear)
+            
+            cy_ui = cy_ui + 10 + w_group("Chams", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("cham_on", "Enable Chams", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_combo("cham_style", "Chams Style", cham_styles, cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("cham_xray", "X-Ray Mode", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_combo("cham_anim", "Animation", cham_anim_modes, cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_slider("cham_anim_spd", "Animation Speed", cx_ui, cy_ui, cw, 1, 20, appear)
+            
+            cy_ui = cy_ui + 10 + w_group("Player ESP", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("esp_on", "Enable ESP", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("esp_wall", "Show Behind Wall", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("esp_box", "Corner Boxes", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("esp_name", "Name Tags", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("esp_health", "Health Bars", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_toggle("esp_snapline", "Snaplines", cx_ui, cy_ui, cw, appear)
+
+        else -- CONFIG
+            cy_ui = cy_ui + w_group("Global Limits", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_slider("set_max_dist", "Max Distance", cx_ui, cy_ui, cw, 10, 2000, appear, "m")
+            
+            cy_ui = cy_ui + 10 + w_group("Visuals", cx_ui, cy_ui, cw, appear)
+            cy_ui = cy_ui + 4 + w_slider("vis_opacity", "Menu Opacity", cx_ui, cy_ui, cw, 10, 100, appear, "%")
+            cy_ui = cy_ui + 4 + w_toggle("vis_stars", "Stars Effect", cx_ui, cy_ui, cw, appear)
+        end
+    else
+        approach("ui_appear", 0.0, 10)
+    end
+
+    ui.mouse.was = ui.mouse.down
+end
+
+utility.OnKey(0x01, "always", function(held) ui.mouse.down = held end)
